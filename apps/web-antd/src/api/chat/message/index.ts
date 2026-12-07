@@ -44,6 +44,15 @@ export function messageAdd(data: MessageForm) {
 }
 
 /**
+ * 新增聊天消息（静默保存，不弹成功提示）
+ * @param data
+ * @returns void
+ */
+export function messageAddSilent(data: MessageForm) {
+  return requestClient.post<void>('/system/message', data);
+}
+
+/**
  * 更新聊天消息
  * @param data
  * @returns void

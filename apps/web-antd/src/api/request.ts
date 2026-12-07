@@ -300,13 +300,13 @@ function createRequestClient(baseURL: string) {
       if (response.config.errorMessageMode === 'modal') {
         Modal.error({
           content: timeoutMsg,
-          title: $t('http.errorTip'),
+          title: '错误提示',
         });
       } else if (response.config.errorMessageMode === 'message') {
         message.error(timeoutMsg);
       }
 
-      throw new Error(timeoutMsg || $t('http.apiRequestFailed'));
+      throw new Error(timeoutMsg || '请求出错，请稍后重试');
     },
   });
 
