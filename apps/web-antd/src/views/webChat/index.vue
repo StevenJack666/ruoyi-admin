@@ -103,6 +103,17 @@ function mapMessages(list: MessageVO[] = []): ChatMessage[] {
   }));
 }
 
+/** 兼容后端返回数组或分页对象 */
+function extractMessageList(data: unknown): MessageVO[] {
+  if (Array.isArray(data)) {
+    return data as MessageVO[];
+  }
+  const result = (data ?? {}) as { rows?: MessageVO[]; data?: MessageVO[] };
+  if (Array.isArray(result.rows)) return result.rows;
+  if (Array.isArray(result.data)) return result.data;
+  return [];
+}
+
 async function loadMessages(
   sessionId: string | number,
   options?: { reset?: boolean }
@@ -115,64 +126,30 @@ async function loadMessages(
     return;
   }
 
-  if (reset) {
-    messagePageNum.value = 1;
-    messageTotal.value = 0;
-    activeMessages.value = [];
-  } else {
-    if (
-      !hasMoreMessages.value ||
-      messagesLoading.value ||
-      messagesLoadingMore.value
-    ) {
-      return;
-    }
-    messagePageNum.value += 1;
-  }
+  // 后端按 sessionId 一次返回该会话全部消息，不再分页
+  if (!reset) return;
 
-  const loadingRef = reset ? messagesLoading : messagesLoadingMore;
-  loadingRef.value = true;
+  messagePageNum.value = 1;
+  messageTotal.value = 0;
+  activeMessages.value = [];
+  messagesLoading.value = true;
 
   try {
-    const data = await messageList({
-      sessionId,
-      pageNum: messagePageNum.value,
-      pageSize: messagePageSize,
-      orderByColumn: "createTime",
-      isAsc: "desc",
-    });
-
-    const list = mapMessages(data.rows ?? []);
-    messageTotal.value = data.total ?? 0;
-
-    if (reset) {
-      // 接口按时间倒序，展示时反转为从旧到新
-      activeMessages.value = [...list].reverse();
-      await scrollToBottom();
-      return;
-    }
-
-    const el = messageListRef.value;
-    const prevHeight = el?.scrollHeight ?? 0;
-    activeMessages.value = [...list].reverse().concat(activeMessages.value);
-    await nextTick();
-    if (el) {
-      el.scrollTop = el.scrollHeight - prevHeight;
-    }
+    const data = await messageList({ sessionId });
+    const list = mapMessages(extractMessageList(data));
+    messageTotal.value = list.length;
+    // 接口按时间正序返回，直接按返回顺序展示
+    activeMessages.value = list;
+    await scrollToBottom();
   } catch {
-    if (!reset) {
-      messagePageNum.value = Math.max(1, messagePageNum.value - 1);
-    }
+    // 加载失败保持空列表
   } finally {
-    loadingRef.value = false;
+    messagesLoading.value = false;
   }
 }
 
-function onMessageScroll(event: Event) {
-  const el = event.target as HTMLElement;
-  if (el.scrollTop > 40) return;
-  if (!activeId.value) return;
-  loadMessages(activeId.value, { reset: false });
+function onMessageScroll(_event: Event) {
+  // 已一次性加载全部消息，无需滚动分页
 }
 
 function onSessionScroll(event: Event) {
@@ -862,14 +839,8 @@ async function sendMessage() {
 
     // 4. 确保消息落库：后端未保存时补写，保证历史记录可回显
     try {
-      const latest = await messageList({
-        sessionId: session.id,
-        pageNum: 1,
-        pageSize: 10,
-        orderByColumn: "createTime",
-        isAsc: "desc",
-      });
-      const rows = latest.rows ?? [];
+      const latest = await messageList({ sessionId: session.id });
+      const rows = extractMessageList(latest);
       const newest = rows[0];
       const persisted =
         newest?.content === content ||
