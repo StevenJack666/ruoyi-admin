@@ -971,9 +971,9 @@ function onPressEnter(event: KeyboardEvent) {
               @click="loadMessages(activeId, { reset: false })">
               点击或上滑加载更早消息
             </div>
-            <div v-else-if="activeMessages.length > 0" class="load-more-tip">
+            <!-- <div v-else-if="activeMessages.length > 0" class="load-more-tip">
               没有更早的消息了
-            </div>
+            </div> -->
 
             <Empty v-if="!messagesLoading && activeMessages.length === 0" class="message-empty" description="暂无聊天记录" />
 
