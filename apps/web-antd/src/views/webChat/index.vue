@@ -8,7 +8,7 @@ import {
   sessionUpdate,
 } from "#/api/chat/session";
 import { messageAddSilent, messageList } from "#/api/chat/message";
-import { chatSend, uploadFile } from "#/api/chat/send";
+import { chatSendStream, uploadFile } from "#/api/chat/send";
 import { agentEnabledOptions } from "#/api/agent/agent";
 import type { AgentVO } from "#/api/agent/agent/model";
 import type { MessageVO } from "#/api/chat/message/model";
@@ -225,6 +225,7 @@ const MAX_CONTENT_CHARS = 8000;
 const input = ref("");
 const inputRef = ref<InstanceType<typeof TextArea>>();
 const sending = ref(false);
+const streamingMessageId = ref("");
 const readingFiles = ref(false);
 const pendingAttachments = ref<ChatAttachment[]>([]);
 const agentOptions = ref<AgentVO[]>([]);
@@ -723,6 +724,10 @@ async function sendMessage() {
 
   const content = buildMessageContent(text, attachments);
 
+  // 发送后立即清空输入框和待发送附件，避免创建会话或流式请求异常时残留
+  input.value = "";
+  pendingAttachments.value = [];
+
   sending.value = true;
   try {
     // 1. 新建态：先调 sessionAdd 创建会话，并在左侧生成新的对话记录
@@ -792,89 +797,116 @@ async function sendMessage() {
     messageTotal.value += 1;
 
     session.updatedAt = "刚刚";
-    input.value = "";
-    pendingAttachments.value = [];
     await scrollToBottom();
 
-    // 3. 调用对话接口，携带选中的智能体和附件 ossId
+    // 3. 流式调用对话接口，携带选中的智能体和附件 ossId
     const agent = agentOptions.value.find(
       (item) => item.id === selectedAgentId.value
     );
-    const response = await chatSend({
-      model: agent?.modelName ?? (agent ? String(agent.modelId) : ""),
-      content,
-      sessionId: String(session.id),
-      agentId: selectedAgentId.value,
-      isUploadFile: attachments.length > 0,
-      ossIds: attachments.map((item) => item.ossId).filter(Boolean),
-    });
 
-    const replyContent =
-      typeof response === "string"
-        ? response
-        : response?.content ?? response?.data?.content ?? response?.data ?? "";
-
+    const assistantId = `m${Date.now() + 1}`;
+    streamingMessageId.value = assistantId;
     activeMessages.value.push({
-      id: `m${Date.now() + 1}`,
+      id: assistantId,
       role: "assistant",
-      content: replyContent || "（未获取到回复内容）",
+      content: "",
       time: nowTime(),
     });
     messageTotal.value += 1;
     session.updatedAt = "刚刚";
     await scrollToBottom();
 
-    // 4. 确保消息落库：后端未保存时补写，保证历史记录可回显
-    const responseId =
-      response && typeof response === "object"
-        ? (response as { id?: number | string }).id
-        : undefined;
-    if (responseId == null) {
-      try {
-        const latest = await messageList({
-          sessionId: session.id,
-          pageNum: 1,
-          pageSize: 10,
-          orderByColumn: "createTime",
-          isAsc: "desc",
-        });
-        const rows = latest.rows ?? [];
-        const newest = rows[0];
-        const persisted =
-          newest?.content === content ||
-          (!!replyContent && newest?.content === replyContent) ||
-          (!!replyContent &&
-            rows.some((row) => row.role === "user" && row.content === content) &&
-            rows.some(
-              (row) => row.role === "assistant" && row.content === replyContent
-            ));
+    let replyContent = "";
+    const updateAssistant = (nextContent: string) => {
+      const target = activeMessages.value.find(
+        (item) => item.id === assistantId
+      );
+      if (target) {
+        target.content = nextContent;
+      }
+    };
 
-        if (!persisted) {
-          const userId = userStore.userInfo?.userId as number;
+    try {
+      replyContent = await chatSendStream(
+        {
+          model: agent?.modelName ?? (agent ? String(agent.modelId) : ""),
+          content,
+          sessionId: String(session.id),
+          agentId: selectedAgentId.value,
+          isUploadFile: attachments.length > 0,
+          ossIds: attachments.map((item) => item.ossId).filter(Boolean),
+        },
+        {
+          onMessage: (_chunk, fullContent) => {
+            replyContent = fullContent;
+            updateAssistant(fullContent);
+            void scrollToBottom();
+          },
+        }
+      );
+
+      if (!replyContent) {
+        replyContent = "（未获取到回复内容）";
+      }
+      updateAssistant(replyContent);
+      await scrollToBottom();
+    } catch (error) {
+      if (!replyContent) {
+        replyContent = "（回复失败，请稍后重试）";
+        updateAssistant(replyContent);
+      }
+      throw error;
+    } finally {
+      streamingMessageId.value = "";
+    }
+
+    // 4. 确保消息落库：后端未保存时补写，保证历史记录可回显
+    try {
+      const latest = await messageList({
+        sessionId: session.id,
+        pageNum: 1,
+        pageSize: 10,
+        orderByColumn: "createTime",
+        isAsc: "desc",
+      });
+      const rows = latest.rows ?? [];
+      const newest = rows[0];
+      const persisted =
+        newest?.content === content ||
+        (!!replyContent && newest?.content === replyContent) ||
+        (!!replyContent &&
+          rows.some((row) => row.role === "user" && row.content === content) &&
+          rows.some(
+            (row) => row.role === "assistant" && row.content === replyContent
+          ));
+
+      if (!persisted) {
+        const userId = userStore.userInfo?.userId as number;
+        await messageAddSilent({
+          sessionId: session.id,
+          userId,
+          content,
+          role: "user",
+          modelName: agent?.modelName,
+        });
+        if (replyContent) {
           await messageAddSilent({
             sessionId: session.id,
             userId,
-            content,
-            role: "user",
+            content: replyContent,
+            role: "assistant",
             modelName: agent?.modelName,
           });
-          if (replyContent) {
-            await messageAddSilent({
-              sessionId: session.id,
-              userId,
-              content: replyContent,
-              role: "assistant",
-              modelName: agent?.modelName,
-            });
-          }
         }
-      } catch {
-        // 消息记录同步失败不影响当前对话展示
       }
+    } catch {
+      // 消息记录同步失败不影响当前对话展示
     }
   } catch {
     message.error("发送失败，请稍后重试");
   } finally {
+    // 对话结束后确保输入框自动清空
+    input.value = "";
     sending.value = false;
   }
 }
@@ -979,7 +1011,13 @@ function onPressEnter(event: KeyboardEvent) {
                 {{ msg.role === "user" ? "我" : "AI" }}
               </div>
               <div class="bubble-wrap">
-                <div class="bubble">
+                <div class="bubble" :class="{
+                  typing:
+                    !msg.content &&
+                    sending &&
+                    msg.role === 'assistant' &&
+                    msg.id === streamingMessageId,
+                }">
                   <div v-if="msg.attachments?.length" class="msg-attachments">
                     <div v-for="file in msg.attachments" :key="file.id" class="msg-attachment">
                       <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl"
@@ -993,6 +1031,13 @@ function onPressEnter(event: KeyboardEvent) {
                   </div>
                   <div v-if="msg.content" class="msg-content">
                     {{ msg.content }}
+                  </div>
+                  <div v-else-if="
+                    sending &&
+                    msg.role === 'assistant' &&
+                    msg.id === streamingMessageId
+                  " class="msg-content">
+                    正在回复…
                   </div>
                 </div>
                 <div class="msg-time">{{ msg.time }}</div>
@@ -1014,12 +1059,7 @@ function onPressEnter(event: KeyboardEvent) {
                 </div>
               </div>
             </div>
-            <div v-if="sending" class="message-row assistant">
-              <div class="avatar">AI</div>
-              <div class="bubble-wrap">
-                <div class="bubble typing">正在回复…</div>
-              </div>
-            </div>
+
           </div>
 
           <footer class="composer">
