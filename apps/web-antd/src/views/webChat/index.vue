@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Component } from "vue";
-import { computed, nextTick, ref, onMounted } from "vue";
+import { computed, nextTick, ref, onBeforeUnmount, onMounted } from "vue";
+import { useClipboard } from "@vueuse/core";
 import {
   sessionList,
   sessionRemove,
@@ -19,6 +20,7 @@ import { useUserStore } from "@vben/stores";
 import {
   CloseOutlined,
   CodeOutlined,
+  CheckOutlined,
   CopyOutlined,
   CustomerServiceOutlined,
   DeleteOutlined,
@@ -202,6 +204,10 @@ const MAX_CONTENT_CHARS = 8000;
 const input = ref("");
 const inputRef = ref<InstanceType<typeof TextArea>>();
 const sending = ref(false);
+/** 正在编辑的消息 id，为空表示未处于编辑态 */
+const editingId = ref("");
+const editingContent = ref("");
+const editInputRef = ref<InstanceType<typeof TextArea>>();
 const streamingMessageId = ref("");
 const readingFiles = ref(false);
 const pendingAttachments = ref<ChatAttachment[]>([]);
@@ -602,20 +608,66 @@ function removeAttachment(id: string) {
 }
 
 /** 复制消息内容 */
+// legacy：浏览器不支持或拒绝 Clipboard API 时（如 http 地址），自动降级为 execCommand 复制
+const { copy: copyText } = useClipboard({ legacy: true });
+
+/** 最近复制成功的消息 id，用于把复制图标短暂显示为对勾 */
+const copiedId = ref("");
+let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearCopiedTimer() {
+  if (copiedTimer) {
+    clearTimeout(copiedTimer);
+    copiedTimer = undefined;
+  }
+}
+
+onBeforeUnmount(clearCopiedTimer);
+
 async function copyMessage(msg: ChatMessage) {
   try {
-    await navigator.clipboard.writeText(msg.content);
-    message.success("已复制");
+    await copyText(msg.content);
+    copiedId.value = msg.id;
+    clearCopiedTimer();
+    copiedTimer = setTimeout(() => {
+      copiedId.value = "";
+    }, 2000);
   } catch {
     message.error("复制失败，请手动选择复制");
   }
 }
 
-/** 编辑消息：回填到输入框，重新发送即生成新消息 */
+/** 编辑消息：在该条消息下方展开输入框，确认后按发送消息处理 */
 async function editMessage(msg: ChatMessage) {
-  input.value = msg.content;
+  if (sending.value) return;
+  editingId.value = msg.id;
+  editingContent.value = msg.content;
   await nextTick();
-  inputRef.value?.focus();
+  // antd TextArea 通过 expose 暴露 focus，但组件类型声明中未包含
+  const editor = editInputRef.value as unknown as
+    | { focus?: () => void }
+    | undefined;
+  editor?.focus?.();
+}
+
+function cancelEdit() {
+  if (sending.value) return;
+  editingId.value = "";
+  editingContent.value = "";
+}
+
+async function confirmEdit() {
+  if (!editingContent.value.trim()) {
+    message.warning("消息内容不能为空");
+    return;
+  }
+  await sendMessage(editingId.value);
+}
+
+function onEditPressEnter(event: KeyboardEvent) {
+  if (event.shiftKey) return;
+  event.preventDefault();
+  confirmEdit();
 }
 
 function buildMessageContent(text: string, attachments: ChatAttachment[]) {
@@ -688,9 +740,15 @@ const beforeUpload: UploadProps["beforeUpload"] = async (file) => {
   return false;
 };
 
-async function sendMessage() {
-  const text = input.value.trim();
-  const attachments = [...pendingAttachments.value];
+/** 发送消息；传入 editTargetId 时为「编辑后重新生成」 */
+async function sendMessage(editTargetId?: string) {
+  const editing = editTargetId
+    ? activeMessages.value.find((item) => item.id === editTargetId)
+    : undefined;
+  const text = (editing ? editingContent.value : input.value).trim();
+  const attachments = editing
+    ? (editing.attachments ?? []).map((item) => ({ ...item }))
+    : [...pendingAttachments.value];
   if (
     (!text && attachments.length === 0) ||
     (!activeSession.value && !isCreating.value) ||
@@ -699,11 +757,14 @@ async function sendMessage() {
     return;
   }
 
-  const content = buildMessageContent(text, attachments);
+  // 编辑的消息内容已包含附件文本，无需再次拼接
+  const content = editing ? text : buildMessageContent(text, attachments);
 
   // 发送后立即清空输入框和待发送附件，避免创建会话或流式请求异常时残留
-  input.value = "";
-  pendingAttachments.value = [];
+  if (!editing) {
+    input.value = "";
+    pendingAttachments.value = [];
+  }
 
   sending.value = true;
   try {
@@ -763,7 +824,7 @@ async function sendMessage() {
     const session = activeSession.value;
     if (!session) return;
 
-    // 2. 乐观插入用户消息
+    // 2. 乐观插入用户消息（编辑发送时作为新消息追加到末尾，原消息保持不变）
     activeMessages.value.push({
       id: `m${Date.now()}`,
       role: "user",
@@ -876,8 +937,13 @@ async function sendMessage() {
   } catch {
     message.error("发送失败，请稍后重试");
   } finally {
-    // 对话结束后确保输入框自动清空
-    input.value = "";
+    // 对话结束后确保输入框自动清空；编辑态不影响底部输入框内容
+    if (editing) {
+      editingId.value = "";
+      editingContent.value = "";
+    } else {
+      input.value = "";
+    }
     sending.value = false;
   }
 }
@@ -982,7 +1048,18 @@ function onPressEnter(event: KeyboardEvent) {
                 {{ msg.role === "user" ? "我" : "AI" }}
               </div>
               <div class="bubble-wrap">
-                <div class="bubble" :class="{
+                <div v-if="msg.id === editingId" class="msg-edit">
+                  <TextArea ref="editInputRef" v-model:value="editingContent" :auto-size="{ minRows: 2, maxRows: 8 }"
+                    :bordered="false" :disabled="sending" placeholder="编辑消息内容" @press-enter="onEditPressEnter" />
+                  <div class="msg-edit-actions">
+                    <!-- <span class="msg-edit-hint">Enter 发送，Shift + Enter 换行</span> -->
+                    <Button :disabled="sending" @click="cancelEdit">取消</Button>
+                    <Button :loading="sending" type="primary" @click="confirmEdit">
+                      发送
+                    </Button>
+                  </div>
+                </div>
+                <div v-else class="bubble" :class="{
                   typing:
                     !msg.content &&
                     sending &&
@@ -994,8 +1071,7 @@ function onPressEnter(event: KeyboardEvent) {
                       <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl"
                         class="msg-attachment-image" />
                       <div v-else class="msg-attachment-file">
-                        <component :is="getFileIcon(file.name).icon"
-                          :style="{ color: getFileIcon(file.name).color }" />
+                        <component :is="getFileIcon(file.name).icon" :style="{ color: getFileIcon(file.name).color }" />
                         <span>{{ file.name }}</span>
                       </div>
                     </div>
@@ -1012,15 +1088,17 @@ function onPressEnter(event: KeyboardEvent) {
                   </div>
                 </div>
                 <div class="msg-time">{{ msg.time }}</div>
-                <div v-if="msg.role === 'user'" class="msg-actions">
-                  <Tooltip title="复制">
-                    <Button :disabled="sending" size="small" type="text" @click="copyMessage(msg)">
+                <div v-if="msg.role === 'user' && msg.id !== editingId" class="msg-actions">
+                  <Tooltip :title="msg.id === copiedId ? '已复制' : '复制'">
+                    <Button :disabled="sending" class="msg-copy-btn" :class="{ copied: msg.id === copiedId }"
+                      size="small" type="text" @click="copyMessage(msg)">
                       <template #icon>
-                        <CopyOutlined />
+                        <CheckOutlined v-if="msg.id === copiedId" />
+                        <CopyOutlined v-else />
                       </template>
                     </Button>
                   </Tooltip>
-                  <Tooltip title="编辑并重新发送">
+                  <Tooltip title="修改">
                     <Button :disabled="sending" size="small" type="text" @click="editMessage(msg)">
                       <template #icon>
                         <EditOutlined />
@@ -1034,52 +1112,54 @@ function onPressEnter(event: KeyboardEvent) {
           </div>
 
           <footer class="composer">
-            <div v-if="pendingAttachments.length > 0" class="attachment-list">
-              <div v-for="file in pendingAttachments" :key="file.id" class="attachment-chip"
-                :title="`${file.name}（${formatSize(file.size)}）`">
-                <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl" class="attachment-chip-preview" />
-                <component :is="getFileIcon(file.name).icon" v-else class="attachment-chip-icon"
-                  :style="{ color: getFileIcon(file.name).color }" />
-                <span class="attachment-chip-name">{{ file.name }}</span>
-                <span class="attachment-chip-size">{{
-                  formatSize(file.size)
-                }}</span>
-                <button class="attachment-chip-remove" type="button" @click="removeAttachment(file.id)">
-                  <CloseOutlined />
-                </button>
+            <div class="input-box">
+              <div v-if="pendingAttachments.length > 0" class="attachment-list">
+                <div v-for="file in pendingAttachments" :key="file.id" class="attachment-chip"
+                  :title="`${file.name}（${formatSize(file.size)}）`">
+                  <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl" class="attachment-chip-preview" />
+                  <component :is="getFileIcon(file.name).icon" v-else class="attachment-chip-icon"
+                    :style="{ color: getFileIcon(file.name).color }" />
+                  <span class="attachment-chip-name">{{ file.name }}</span>
+                  <span class="attachment-chip-size">{{
+                    formatSize(file.size)
+                  }}</span>
+                  <button class="attachment-chip-remove" type="button" @click="removeAttachment(file.id)">
+                    <CloseOutlined />
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <TextArea ref="inputRef" v-model:value="input" :auto-size="{ minRows: 3, maxRows: 6 }"
-              :disabled="sending" placeholder="输入消息，Enter 发送，Shift + Enter 换行；可上传附件；"
-              @press-enter="onPressEnter" />
-            <div class="composer-actions">
-              <div class="composer-left">
-                <Select v-model:value="selectedAgentId" class="agent-select" :disabled="sending" :loading="agentLoading"
-                  :options="agentSelectOptions" placeholder="选择智能体" />
-                <Upload :before-upload="beforeUpload" :disabled="sending || readingFiles" :show-upload-list="false"
-                  multiple>
-                  <Tooltip title="上传附件（文本内容将写入消息）">
-                    <Button :loading="readingFiles" :disabled="sending">
-                      <template #icon>
-                        <PaperClipOutlined />
-                      </template>
-                      附件
-                    </Button>
+              <TextArea ref="inputRef" v-model:value="input" :auto-size="{ minRows: 2, maxRows: 8 }" :bordered="false"
+                :disabled="sending" placeholder="输入消息，Enter 发送，Shift + Enter 换行" @press-enter="onPressEnter" />
+
+              <div class="input-toolbar">
+                <div class="toolbar-left">
+                  <Select v-model:value="selectedAgentId" class="agent-select" :bordered="false" :disabled="sending"
+                    :loading="agentLoading" :options="agentSelectOptions" placeholder="选择智能体" />
+                  <Tooltip :title="`上传附件，文本类附件会读取内容并拼入消息；最多 ${MAX_ATTACHMENTS} 个附件，单文件不超过 5MB`">
+                    <Upload :before-upload="beforeUpload" :disabled="sending || readingFiles" :show-upload-list="false"
+                      multiple>
+                      <Button class="upload-btn" :loading="readingFiles" :disabled="sending" shape="circle">
+                        <template #icon>
+                          <PaperClipOutlined />
+                        </template>
+                      </Button>
+                    </Upload>
                   </Tooltip>
-                </Upload>
-                <span class="hint">
-                  文本类附件会读取内容并拼入消息；最多
-                  {{ MAX_ATTACHMENTS }} 个，单文件 ≤ 5MB
-                </span>
+                </div>
+                <Tooltip title="发送（Enter）">
+                  <Button :disabled="!canSend" :loading="sending" class="send-btn" shape="circle" type="primary"
+                    @click="sendMessage()">
+                    <template #icon>
+                      <SendOutlined />
+                    </template>
+                  </Button>
+                </Tooltip>
               </div>
-              <Button :disabled="!canSend" :loading="sending" type="primary" @click="sendMessage">
-                <template #icon>
-                  <SendOutlined />
-                </template>
-                发送
-              </Button>
             </div>
+            <!-- <div class="composer-hint">
+              文本类附件会读取内容并拼入消息；最多 {{ MAX_ATTACHMENTS }} 个附件，单文件不超过 5MB
+            </div> -->
           </footer>
         </template>
 
@@ -1354,8 +1434,55 @@ function onPressEnter(event: KeyboardEvent) {
   transition: opacity 0.2s;
 }
 
+/* 消息内联编辑框 */
+.msg-edit {
+  width: 520px;
+  max-width: 100%;
+  padding: 6px 12px 10px;
+  border: 1px solid hsl(var(--primary) / 50%);
+  border-radius: 12px;
+  background: hsl(var(--background));
+  box-shadow: 0 2px 10px rgb(0 0 0 / 6%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.msg-edit:focus-within {
+  border-color: hsl(var(--primary) / 70%);
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 12%);
+}
+
+.msg-edit :deep(.ant-input) {
+  padding: 8px 4px;
+  font-size: 14px;
+  background: transparent;
+  resize: none;
+}
+
+.msg-edit-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.msg-edit-hint {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
 .message-row:hover .msg-actions {
   opacity: 1;
+}
+
+.msg-actions .msg-copy-btn.copied {
+  color: hsl(var(--primary));
 }
 
 .msg-actions :deep(.ant-btn) {
@@ -1370,9 +1497,86 @@ function onPressEnter(event: KeyboardEvent) {
 }
 
 .composer {
-  padding: 16px 20px 20px;
+  padding: 12px 20px 16px;
   border-top: 1px solid hsl(var(--border));
   background: hsl(var(--background));
+}
+
+/* 输入区：文本框 + 工具栏集成在同一个容器内 */
+.input-box {
+  padding: 6px 12px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 16px;
+  background: hsl(var(--background));
+  box-shadow: 0 2px 10px rgb(0 0 0 / 4%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.input-box:focus-within {
+  border-color: hsl(var(--primary) / 60%);
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 10%);
+}
+
+.input-box :deep(.ant-input) {
+  padding: 8px 4px;
+  font-size: 14px;
+  background: transparent;
+  resize: none;
+}
+
+.input-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.toolbar-left {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.agent-select {
+  flex-shrink: 0;
+  width: 150px;
+}
+
+.agent-select:deep(.ant-select-selector) {
+  padding: 0 8px !important;
+  font-size: 13px;
+  background: hsl(var(--muted) / 45%) !important;
+  border-radius: 999px !important;
+}
+
+.upload-btn {
+  color: hsl(var(--muted-foreground));
+}
+
+.upload-btn:not(:disabled):hover {
+  color: hsl(var(--primary));
+  background: hsl(var(--accent));
+}
+
+.send-btn {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+}
+
+.send-btn:not(:disabled) {
+  box-shadow: 0 2px 8px hsl(var(--primary) / 35%);
+}
+
+.composer-hint {
+  margin-top: 6px;
+  padding-left: 4px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  text-align: center;
 }
 
 .attachment-list {
@@ -1439,35 +1643,6 @@ function onPressEnter(event: KeyboardEvent) {
 .attachment-chip-remove:hover {
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
-}
-
-.composer-actions {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 12px;
-}
-
-.composer-left {
-  display: flex;
-  flex: 1;
-  gap: 12px;
-  align-items: center;
-  min-width: 0;
-}
-
-.agent-select {
-  flex-shrink: 0;
-  width: 160px;
-}
-
-.hint {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: hsl(var(--muted-foreground));
 }
 
 .chat-empty {
