@@ -1,5 +1,32 @@
 import type { BaseEntity, PageQuery } from '#/api/common';
 
+export interface MessageFileVO {
+  /**
+   * 文件 id（上传后返回的 ossId）
+   */
+  ossId?: number | string;
+  /**
+   * 存储文件名
+   */
+  fileName?: string;
+  /**
+   * 原始文件名
+   */
+  originalName?: string;
+  /**
+   * 文件后缀
+   */
+  fileSuffix?: string;
+  /**
+   * 文件大小（字节）
+   */
+  fileSize?: number;
+  /**
+   * 访问地址
+   */
+  url?: string;
+}
+
 export interface MessageVO {
   /**
    * 主键
@@ -40,6 +67,11 @@ export interface MessageVO {
    * 备注
    */
   remark: string;
+
+  /**
+   * 消息附件列表
+   */
+  fileList?: MessageFileVO[];
 }
 
 export interface MessageForm extends BaseEntity {

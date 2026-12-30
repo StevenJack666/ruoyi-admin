@@ -60,7 +60,7 @@ interface ChatAttachment {
   /** 读取到的文本内容；图片等则为空 */
   content: string;
   /** 图片预览地址 */
-  previewUrl?: string;
+  url?: string;
   readable: boolean;
   /** 上传后返回的 ossId */
   ossId?: number | string;
@@ -71,7 +71,8 @@ interface ChatMessage {
   role: "assistant" | "user";
   content: string;
   time: string;
-  attachments?: ChatAttachment[];
+  /** 消息附件列表 */
+  fileList?: ChatAttachment[];
 }
 
 const isCreating = ref(false);
@@ -102,7 +103,48 @@ function mapMessages(list: MessageVO[] = []): ChatMessage[] {
     role: item.role === "user" ? "user" : "assistant",
     content: item.content ?? "",
     time: (item as MessageVO & { createTime?: string }).createTime ?? "",
+    fileList: normalizeFileList(item.fileList),
   }));
+}
+
+const IMAGE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "ico",
+]);
+
+/** 是否为图片附件（后端返回的历史附件通常都带 url，不能只凭 url 判断） */
+function isImageAttachment(file: ChatAttachment) {
+  return (
+    file.type?.startsWith("image/") ||
+    IMAGE_EXTENSIONS.has(getExtension(file.name))
+  );
+}
+
+
+function normalizeFileList(list: unknown): ChatAttachment[] {
+  if (!Array.isArray(list)) return [];
+  return list.map((raw, index) => {
+    const file = (raw ?? {}) as Record<string, any>;
+    const name = String(
+      file.originalName ?? file.fileName ?? file.name ?? `附件${index + 1}`
+    );
+    return {
+      id: String(file.ossId ?? file.id ?? `${index}-${name}`),
+      name,
+      size: Number(file.fileSize ?? file.size ?? 0),
+      type: String(file.fileSuffix ?? file.type ?? getExtension(name)),
+      content: "",
+      url: file.url ?? file.fileUrl ?? undefined,
+      readable: false,
+      ossId: file.ossId ?? file.id,
+    };
+  });
 }
 
 /** 兼容后端返回数组或分页对象 */
@@ -224,9 +266,7 @@ const activeSession = computed(() =>
 
 const canSend = computed(
   () =>
-    (!!input.value.trim() || pendingAttachments.value.length > 0) &&
-    !sending.value &&
-    !readingFiles.value
+    input.value.trim().length > 0 && !sending.value && !readingFiles.value
 );
 
 const agentSelectOptions = computed(() =>
@@ -727,7 +767,7 @@ const beforeUpload: UploadProps["beforeUpload"] = async (file) => {
       attachment.content = text;
       attachment.readable = true;
     } else if (isImageFile(file as File)) {
-      attachment.previewUrl = await readFileAsDataUrl(file as File);
+      attachment.url = await readFileAsDataUrl(file as File);
     }
 
     pendingAttachments.value.push(attachment);
@@ -747,10 +787,11 @@ async function sendMessage(editTargetId?: string) {
     : undefined;
   const text = (editing ? editingContent.value : input.value).trim();
   const attachments = editing
-    ? (editing.attachments ?? []).map((item) => ({ ...item }))
+    ? (editing.fileList ?? []).map((item) => ({ ...item }))
     : [...pendingAttachments.value];
+  // 空消息不允许发送（附件需配合文本内容一起发送）
   if (
-    (!text && attachments.length === 0) ||
+    !text ||
     (!activeSession.value && !isCreating.value) ||
     sending.value
   ) {
@@ -830,7 +871,7 @@ async function sendMessage(editTargetId?: string) {
       role: "user",
       content,
       time: nowTime(),
-      attachments: attachments.map((item) => ({ ...item })),
+      fileList: attachments.map((item) => ({ ...item })),
     });
     messageTotal.value += 1;
 
@@ -1066,9 +1107,9 @@ function onPressEnter(event: KeyboardEvent) {
                     msg.role === 'assistant' &&
                     msg.id === streamingMessageId,
                 }">
-                  <div v-if="msg.attachments?.length" class="msg-attachments">
-                    <div v-for="file in msg.attachments" :key="file.id" class="msg-attachment">
-                      <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl"
+                  <div v-if="msg.fileList?.length" class="msg-attachments">
+                    <div v-for="file in msg.fileList" :key="file.id" class="msg-attachment">
+                      <img v-if="isImageAttachment(file) && file.url" :alt="file.name" :src="file.url"
                         class="msg-attachment-image" />
                       <div v-else class="msg-attachment-file">
                         <component :is="getFileIcon(file.name).icon" :style="{ color: getFileIcon(file.name).color }" />
@@ -1116,7 +1157,8 @@ function onPressEnter(event: KeyboardEvent) {
               <div v-if="pendingAttachments.length > 0" class="attachment-list">
                 <div v-for="file in pendingAttachments" :key="file.id" class="attachment-chip"
                   :title="`${file.name}（${formatSize(file.size)}）`">
-                  <img v-if="file.previewUrl" :alt="file.name" :src="file.previewUrl" class="attachment-chip-preview" />
+                  <img v-if="isImageAttachment(file) && file.url" :alt="file.name" :src="file.url"
+                    class="attachment-chip-preview" />
                   <component :is="getFileIcon(file.name).icon" v-else class="attachment-chip-icon"
                     :style="{ color: getFileIcon(file.name).color }" />
                   <span class="attachment-chip-name">{{ file.name }}</span>
@@ -1147,7 +1189,7 @@ function onPressEnter(event: KeyboardEvent) {
                     </Upload>
                   </Tooltip>
                 </div>
-                <Tooltip title="发送（Enter）">
+                <Tooltip placement="topRight" title="发送（Enter）">
                   <Button :disabled="!canSend" :loading="sending" class="send-btn" shape="circle" type="primary"
                     @click="sendMessage()">
                     <template #icon>
@@ -1565,6 +1607,13 @@ function onPressEnter(event: KeyboardEvent) {
   flex-shrink: 0;
   width: 36px;
   height: 36px;
+}
+
+.send-btn:disabled {
+  color: hsl(var(--muted-foreground) / 70%) !important;
+  background: hsl(var(--muted)) !important;
+  border-color: transparent !important;
+  box-shadow: none;
 }
 
 .send-btn:not(:disabled) {
